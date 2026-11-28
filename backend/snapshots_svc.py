@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth import current_user, require_roles
-from db import audit, connect, row_to_dict, rows_to_list
+from db import audit, canon_addr, connect, row_to_dict, rows_to_list
 from locks import release, try_acquire
 from policies import assert_council_active, assert_snapshot_status
 
@@ -58,12 +58,20 @@ def create_draft(body: SnapshotIn, user=Depends(require_roles("admin", "delegate
         )
         sid = cur.lastrowid
         total = 0.0
+        # 同址归一：同一地址不得以大小写变体在快照里重复占票权。
+        # 同址取该地址在登记表中的最大算力行，保证一个地址只占一行；
+        # 委托/登记层面的同址合并不在本专项范围内。
+        per_addr: dict[str, float] = {}
         for d in conn.execute("SELECT * FROM delegates WHERE status='active'").fetchall():
+            addr = canon_addr(d["address"])
+            power = float(d["voting_power"])
+            per_addr[addr] = max(per_addr.get(addr, 0.0), power)
+        for addr, power in per_addr.items():
             conn.execute(
                 "INSERT INTO snapshot_rows(snapshot_id,address,power) VALUES(?,?,?)",
-                (sid, d["address"], d["voting_power"]),
+                (sid, addr, power),
             )
-            total += float(d["voting_power"])
+            total += power
         conn.execute("UPDATE power_snapshots SET total_power=? WHERE id=?", (total, sid))
         audit(conn, user["username"], "snapshot.draft", body.code, body.block_label)
         conn.commit()

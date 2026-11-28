@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from auth import current_user, require_roles
-from db import audit, connect, row_to_dict, rows_to_list
+from db import audit, connect, effective_tally, effective_total_power, row_to_dict, rows_to_list
 from policies import assert_council_active, assert_proposal_status, assert_snapshot_status, quorum_ok
 
 router = APIRouter(prefix="/api/proposals", tags=["proposals"])
@@ -108,18 +108,23 @@ def tally_proposal(proposal_id: int, user=Depends(require_roles("admin", "delega
         snap = conn.execute(
             "SELECT * FROM power_snapshots WHERE id=?", (prop["snapshot_id"],)
         ).fetchone()
+        total = effective_total_power(conn, snap)
+        yes, no, abstain = effective_tally(conn, prop)
         reached, passed = quorum_ok(
-            prop["yes_power"],
-            prop["no_power"],
-            prop["abstain_power"],
-            snap["total_power"],
+            yes,
+            no,
+            abstain,
+            total,
             council["quorum_bps"],
             council["pass_bps"],
         )
         status = "passed" if passed else "failed"
         if not reached:
             status = "failed"
-        conn.execute("UPDATE proposals SET status=? WHERE id=?", (status, proposal_id))
+        conn.execute(
+            "UPDATE proposals SET yes_power=?, no_power=?, abstain_power=?, status=? WHERE id=?",
+            (yes, no, abstain, status, proposal_id),
+        )
         audit(conn, user["username"], "proposal.tally", prop["code"], status)
         conn.commit()
         return get_proposal(proposal_id, user)

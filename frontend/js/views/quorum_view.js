@@ -41,6 +41,7 @@ window.VSQuorum = {
       <button class="btn" @click="loadPreview">测算</button>
       <div v-if="preview" style="margin-top:0.75rem">
         <p>出席 bps {{ preview.turnout_bps }} · 赞成占比 bps {{ preview.yes_share_bps }}</p>
+        <p>出席算力 {{ preview.cast_power }} / 总票权 {{ preview.total_power }}</p>
         <p>
           法定人数
           <span class="tag" :class="preview.quorum_reached ? 'ok' : 'warn'">{{ preview.quorum_reached ? '已达' : '未达' }}</span>
@@ -48,6 +49,7 @@ window.VSQuorum = {
           <span class="tag" :class="preview.would_pass ? 'ok' : 'bad'">{{ preview.would_pass ? '可通过' : '未通过' }}</span>
         </p>
         <p>距法定人数缺口算力 {{ preview.gap_to_quorum }}</p>
+        <p class="msg">口径：同提案同地址只计一笔正式票，双票不双倍出席；总票权按地址去重。</p>
       </div>
     </div>
     <div class="panel">

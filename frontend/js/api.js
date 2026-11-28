@@ -45,6 +45,12 @@ window.VSApi = (function () {
     cancelProposal: (id) => req(`/api/proposals/${id}/cancel`, { method: "POST" }),
     ballots: (proposalId) => req(proposalId ? `/api/ballots?proposal_id=${proposalId}` : "/api/ballots"),
     castBallot: (body) => req("/api/ballots", { method: "POST", body: JSON.stringify(body) }),
+    contention: (proposalId, address) => {
+      const q = new URLSearchParams();
+      if (proposalId) q.set("proposal_id", proposalId);
+      if (address) q.set("address", address);
+      return req("/api/audit/contention" + (q.toString() ? "?" + q.toString() : ""));
+    },
     timelock: () => req("/api/timelock"),
     enqueue: (body) => req("/api/timelock/enqueue", { method: "POST", body: JSON.stringify(body) }),
     markReady: (id) => req(`/api/timelock/${id}/mark-ready`, { method: "POST" }),

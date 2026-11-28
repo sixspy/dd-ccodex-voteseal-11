@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 
 from auth import current_user
-from db import connect, row_to_dict
+from db import connect, effective_tally, effective_total_power, row_to_dict
 from policies import quorum_ok
 
 router = APIRouter(prefix="/api/quorum", tags=["quorum"])
@@ -22,15 +22,14 @@ def preview(proposal_id: int, user=Depends(current_user)):
         ).fetchone()
         if not council:
             raise HTTPException(404, "议事会不存在")
-        total = 0.0
+        snap = None
         if prop["snapshot_id"]:
             snap = conn.execute(
                 "SELECT * FROM power_snapshots WHERE id=?", (prop["snapshot_id"],)
             ).fetchone()
-            total = float(snap["total_power"]) if snap else 0.0
-        yes = float(prop["yes_power"])
-        no = float(prop["no_power"])
-        abstain = float(prop["abstain_power"])
+        # 同址双票互斥口径：票面与总分母都按地址去重，禁止同址双票当双倍出席。
+        total = effective_total_power(conn, snap)
+        yes, no, abstain = effective_tally(conn, prop)
         cast = yes + no + abstain
         reached, passed = quorum_ok(
             yes, no, abstain, total, council["quorum_bps"], council["pass_bps"]
@@ -67,17 +66,18 @@ def council_matrix(council_id: int, user=Depends(current_user)):
         ).fetchall()
         out = []
         for prop in props:
-            total = 0.0
+            snap = None
             if prop["snapshot_id"]:
                 snap = conn.execute(
-                    "SELECT total_power FROM power_snapshots WHERE id=?",
+                    "SELECT * FROM power_snapshots WHERE id=?",
                     (prop["snapshot_id"],),
                 ).fetchone()
-                total = float(snap["total_power"]) if snap else 0.0
+            total = effective_total_power(conn, snap)
+            yes, no, abstain = effective_tally(conn, prop)
             reached, passed = quorum_ok(
-                prop["yes_power"],
-                prop["no_power"],
-                prop["abstain_power"],
+                yes,
+                no,
+                abstain,
                 total,
                 council["quorum_bps"],
                 council["pass_bps"],
@@ -87,9 +87,9 @@ def council_matrix(council_id: int, user=Depends(current_user)):
                     "proposal_id": prop["id"],
                     "code": prop["code"],
                     "status": prop["status"],
-                    "yes_power": prop["yes_power"],
-                    "no_power": prop["no_power"],
-                    "abstain_power": prop["abstain_power"],
+                    "yes_power": yes,
+                    "no_power": no,
+                    "abstain_power": abstain,
                     "total_power": total,
                     "quorum_reached": reached,
                     "would_pass": passed,

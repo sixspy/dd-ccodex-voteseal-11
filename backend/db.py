@@ -25,10 +25,73 @@ PRODUCT_META = {
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
+
+
+def canon_addr(value: str | None) -> str:
+    """地址归一：同址大小写变体视为同一票权主体。"""
+    return (value or "").strip().lower()
+
+
+def dedup_tally(conn: sqlite3.Connection, proposal_id: int) -> tuple[float, float, float]:
+    """按地址去重后的正式票面：每个地址只认最早一笔正式选票。"""
+    rows = conn.execute(
+        "SELECT choice, power FROM ballots WHERE id IN ("
+        "SELECT MIN(id) FROM ballots WHERE proposal_id=? GROUP BY lower(trim(voter)))",
+        (proposal_id,),
+    ).fetchall()
+    yes = no = abstain = 0.0
+    for row in rows:
+        if row["choice"] == "yes":
+            yes += float(row["power"])
+        elif row["choice"] == "no":
+            no += float(row["power"])
+        elif row["choice"] == "abstain":
+            abstain += float(row["power"])
+    return yes, no, abstain
+
+
+def dedup_total_power(conn: sqlite3.Connection, snapshot_id: int | None) -> float:
+    """快照总算力按地址去重，禁止同址多行放大分母。"""
+    if not snapshot_id:
+        return 0.0
+    row = conn.execute(
+        "SELECT COALESCE(SUM(power), 0) total FROM ("
+        "SELECT MAX(power) power FROM snapshot_rows WHERE snapshot_id=? "
+        "GROUP BY lower(trim(address)))",
+        (snapshot_id,),
+    ).fetchone()
+    return float(row["total"]) if row else 0.0
+
+
+def effective_total_power(conn: sqlite3.Connection, snap) -> float:
+    """快照总票权口径：有行时按地址去重；无行时回落到已存 total_power。"""
+    if snap is None:
+        return 0.0
+    sid = snap["id"]
+    has_row = conn.execute(
+        "SELECT 1 FROM snapshot_rows WHERE snapshot_id=? LIMIT 1", (sid,)
+    ).fetchone()
+    if has_row:
+        return dedup_total_power(conn, sid)
+    return float(snap["total_power"])
+
+
+def effective_tally(conn: sqlite3.Connection, prop) -> tuple[float, float, float]:
+    """正式票面口径：有选票行时按地址去重测算；无选票行时回落到已存票面。
+
+    回落分支保护种子/历史提案（只存合计、未存逐票），避免法定人数页把它们清零。
+    """
+    has_ballot = conn.execute(
+        "SELECT 1 FROM ballots WHERE proposal_id=? LIMIT 1", (prop["id"],)
+    ).fetchone()
+    if has_ballot:
+        return dedup_tally(conn, prop["id"])
+    return float(prop["yes_power"]), float(prop["no_power"]), float(prop["abstain_power"])
 
 
 SCHEMA = """
@@ -108,6 +171,15 @@ CREATE TABLE IF NOT EXISTS ballots(
   created_at REAL NOT NULL,
   note TEXT NOT NULL DEFAULT '',
   UNIQUE(proposal_id, voter)
+);
+CREATE TABLE IF NOT EXISTS ballot_contention(
+  id INTEGER PRIMARY KEY,
+  code TEXT NOT NULL,
+  proposal_id INTEGER NOT NULL,
+  address TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS timelock_queue(
   id INTEGER PRIMARY KEY,
@@ -341,10 +413,105 @@ def seed(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_canon_uniqueness(conn: sqlite3.Connection) -> None:
+    """同址双票互斥 / 同址快照行不放大分母：建归一唯一索引前先清历史脏行。
+
+    历史库可能已有大小写变体的同址多行：
+    - 正式票保留每张同址最早一条，其余搬进 ballot_contention 争用痕后删除，并重算票面；
+    - 快照行保留同址最大算力一条，其余写审计痕后删除，并重算 total_power。
+    清退完成后建归一唯一索引，此后数据库层直接拒绝同址双落。
+    """
+    dup_ballots = conn.execute(
+        "SELECT proposal_id, lower(trim(voter)) addr, GROUP_CONCAT(code) codes "
+        "FROM ballots GROUP BY 1, 2 HAVING COUNT(*) > 1"
+    ).fetchall()
+    affected_props: set[int] = set()
+    for dup in dup_ballots:
+        affected_props.add(dup["proposal_id"])
+        keep = conn.execute(
+            "SELECT MIN(id) FROM ballots WHERE proposal_id=? AND lower(trim(voter))=?",
+            (dup["proposal_id"], dup["addr"]),
+        ).fetchone()[0]
+        # 只保留最早一笔正式票，余下的同址行作为争用痕迹后删除。
+        losers = conn.execute(
+            "SELECT code FROM ballots WHERE proposal_id=? AND lower(trim(voter))=? AND id<>?",
+            (dup["proposal_id"], dup["addr"], keep),
+        ).fetchall()
+        for loser in losers:
+            detail = (
+                f"同址双票互斥 提案={dup['proposal_id']} 地址={dup['addr']} "
+                f"票号={loser['code']} 迁移清退重复正式票"
+            )
+            conn.execute(
+                "INSERT INTO ballot_contention(code,proposal_id,address,reason,detail,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (loser["code"], dup["proposal_id"], dup["addr"], "迁移清退", detail, time.time()),
+            )
+        conn.execute(
+            "DELETE FROM ballots WHERE proposal_id=? AND lower(trim(voter))=? AND id<>?",
+            (dup["proposal_id"], dup["addr"], keep),
+        )
+
+    dup_rows = conn.execute(
+        "SELECT snapshot_id, lower(trim(address)) addr FROM snapshot_rows "
+        "GROUP BY 1, 2 HAVING COUNT(*) > 1"
+    ).fetchall()
+    affected_snaps: set[int] = set()
+    for dup in dup_rows:
+        affected_snaps.add(dup["snapshot_id"])
+        keep = conn.execute(
+            "SELECT id, power FROM snapshot_rows WHERE snapshot_id=? AND lower(trim(address))=? "
+            "ORDER BY power DESC, id ASC LIMIT 1",
+            (dup["snapshot_id"], dup["addr"]),
+        ).fetchone()
+        losers = conn.execute(
+            "SELECT power FROM snapshot_rows WHERE snapshot_id=? AND lower(trim(address))=? AND id<>?",
+            (dup["snapshot_id"], dup["addr"], keep["id"]),
+        ).fetchall()
+        for loser in losers:
+            audit(
+                conn,
+                "migration",
+                "snapshot.row_dedup",
+                f"snapshot:{dup['snapshot_id']}",
+                f"地址={dup['addr']} 保留算力={keep['power']} 清退算力={loser['power']}",
+            )
+        conn.execute(
+            "DELETE FROM snapshot_rows WHERE snapshot_id=? AND lower(trim(address))=? AND id<>?",
+            (dup["snapshot_id"], dup["addr"], keep["id"]),
+        )
+
+    # 清退重复快照行后重算总票权，禁止陈旧分母留在快照表里。
+    for sid in affected_snaps:
+        conn.execute(
+            "UPDATE power_snapshots SET total_power=? WHERE id=?",
+            (dedup_total_power(conn, sid), sid),
+        )
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_ballots_proposal_canon_voter "
+        "ON ballots(proposal_id, lower(trim(voter)))"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_snapshot_rows_canon_address "
+        "ON snapshot_rows(snapshot_id, lower(trim(address)))"
+    )
+
+    # 清退重复票后重算受影响提案的正式票面，禁止旧双计残值留在表里。
+    for pid in affected_props:
+        yes, no, abstain = dedup_tally(conn, pid)
+        conn.execute(
+            "UPDATE proposals SET yes_power=?, no_power=?, abstain_power=? WHERE id=?",
+            (yes, no, abstain, pid),
+        )
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
         seed(conn)
+        _migrate_canon_uniqueness(conn)
+        conn.commit()
 
 
 def row_to_dict(row: sqlite3.Row | None):

@@ -39,4 +39,5 @@ def dashboard(user=Depends(current_user)):
             "receipts": c("SELECT COUNT(*) FROM execution_receipts"),
             "vetoes": c("SELECT COUNT(*) FROM veto_records"),
             "open_locks": c("SELECT COUNT(*) FROM resource_locks"),
+            "ballot_contention": c("SELECT COUNT(*) FROM ballot_contention"),
         }

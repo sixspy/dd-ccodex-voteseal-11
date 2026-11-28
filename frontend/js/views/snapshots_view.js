@@ -43,6 +43,7 @@ window.VSSnapshots = {
     </div>
     <div class="panel" v-if="detail">
       <h2>快照明细 {{ detail.code }}</h2>
+      <p class="msg">同址归一：同一地址只写一行，总算力不因大小写变体放大（总票权 {{ detail.total_power }}，共 {{ detail.rows.length }} 行）。</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th>地址</th><th>算力</th></tr></thead>
